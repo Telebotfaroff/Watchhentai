@@ -1,8 +1,10 @@
 import asyncio
 import html
 import logging
+import math
 import os
 import time
+from collections import deque
 from urllib.parse import urlparse
 
 from dotenv import load_dotenv
@@ -42,6 +44,15 @@ def _format_bytes(value: int) -> str:
     return f"{value / (1024 ** 2):.1f} MB"
 
 
+def _format_duration(seconds: float) -> str:
+    if seconds < 0 or not math.isfinite(seconds):
+        return "Calculating…"
+    seconds = int(seconds)
+    hours, remainder = divmod(seconds, 3600)
+    minutes, secs = divmod(remainder, 60)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+
+
 class ProgressReporter:
     def __init__(self, message, title: str, batch_label: str = ""):
         self.message = message
@@ -52,15 +63,31 @@ class ProgressReporter:
         self.total = 0
         self.started = time.monotonic()
         self.updated = self.started
+        self.samples = deque(maxlen=20)
+        self.speed_bps = 0.0
         self.lock = asyncio.Lock()
         self.refresh_task = None
         self.closed = False
 
     def set(self, phase: str, current: int = 0, total: int = 0):
+        now = time.monotonic()
+        current = max(0, int(current or 0))
+        if phase != self.phase or current < self.current:
+            self.samples.clear()
+            self.speed_bps = 0.0
         self.phase = phase
-        self.current = max(0, int(current or 0))
+        self.current = current
         self.total = max(0, int(total or 0))
-        self.updated = time.monotonic()
+        self.updated = now
+        if phase in {"Downloading", "Uploading to Telegram"}:
+            self.samples.append((now, current))
+            while len(self.samples) > 1 and now - self.samples[0][0] > 15:
+                self.samples.popleft()
+            if len(self.samples) >= 2:
+                elapsed = self.samples[-1][0] - self.samples[0][0]
+                transferred = self.samples[-1][1] - self.samples[0][1]
+                if elapsed > 0 and transferred >= 0:
+                    self.speed_bps = transferred / elapsed
 
     def render(self) -> str:
         lines = []
@@ -72,6 +99,15 @@ class ProgressReporter:
             percent = min(100, int(self.current * 100 / self.total))
             lines.append(f"<code>{_progress_bar(self.current, self.total)}</code>  <b>{percent}%</b>")
             lines.append(f"{_format_bytes(self.current)} / {_format_bytes(self.total)}")
+            if self.phase in {"Downloading", "Uploading to Telegram"}:
+                if self.speed_bps > 0:
+                    speed = f"{_format_bytes(self.speed_bps)}/s"
+                    remaining = max(0, self.total - self.current) / self.speed_bps
+                    eta = _format_duration(remaining)
+                else:
+                    speed = "Calculating…"
+                    eta = "Calculating…"
+                lines.append(f"Speed: <b>{speed}</b>  •  ETA: <b>{eta}</b>")
         else:
             lines.append(f"<code>{_progress_bar(0, 0)}</code>  Waiting for progress data…")
         lines.append(f"<i>Auto-refresh: every {PROGRESS_REFRESH_SECONDS}s</i>")
