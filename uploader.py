@@ -53,6 +53,7 @@ async def upload_video(
     video_path: str,
     title: str,
     source_url: str,
+    progress=None,
 ):
     size = os.path.getsize(video_path)
     max_bytes = int(float(os.getenv("MAX_FILE_SIZE_MB", "1900")) * 1_000_000)
@@ -84,6 +85,7 @@ async def upload_video(
                 thumb=thumbnail_path,
                 file_name=os.path.basename(video_path),
                 supports_streaming=True,
+                progress=progress,
             )
     finally:
         try:
