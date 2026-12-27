@@ -84,6 +84,29 @@ def scrape_series_details(url: str) -> dict:
     return {"title": title[:220], "url": url, "episodes": episodes}
 
 
+def extract_download_url(episode_url: str) -> str:
+    """Resolve the site's Download button to its direct media URL."""
+    episode_url = parse_watchhentai_url(episode_url)
+    episode_soup = fetch_soup(episode_url)
+    download_link = episode_soup.select_one('a[href*="/download/"]')
+    if not download_link:
+        raise ValueError("The episode page has no Download link.")
+
+    download_page_url = urljoin(episode_url, download_link.get("href", ""))
+    download_soup = fetch_soup(download_page_url)
+    button = download_soup.select_one("[data-download-url]")
+    if not button:
+        raise ValueError("The Download page did not expose a direct media URL.")
+
+    media_url = (button.get("data-download-url") or "").strip()
+    if not media_url:
+        raise ValueError("The Download button contains an empty media URL.")
+    media_url = urljoin(download_page_url, media_url)
+    if urlparse(media_url).scheme not in {"http", "https"}:
+        raise ValueError("The Download button returned an unsupported URL.")
+    return media_url
+
+
 def scrape_page_metadata(url: str) -> dict:
     url = parse_watchhentai_url(url)
     soup = fetch_soup(url)
