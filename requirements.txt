@@ -2,3 +2,4 @@ python-telegram-bot>=21.0,<23.0
 requests>=2.32.0,<3.0
 beautifulsoup4>=4.12.0,<5.0
 python-dotenv>=1.0.0,<2.0
+git+https://github.com/rjriajul/wzgram.git@016ce19ef7136c3d8423bae26e5b3d4cd972bb44
