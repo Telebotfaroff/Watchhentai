@@ -3,6 +3,8 @@ import html
 import logging
 import math
 import os
+import json
+import tempfile
 import time
 from collections import deque
 from urllib.parse import urlparse
@@ -28,6 +30,44 @@ log = logging.getLogger("watchhentai")
 MAX_SERIES_EPISODES = 40
 PROGRESS_REFRESH_SECONDS = 10
 BAR_WIDTH = 12
+UPLOAD_SETTINGS_FILE = os.getenv("UPLOAD_SETTINGS_FILE", "upload_settings.json")
+
+
+def _load_upload_settings():
+    try:
+        with open(UPLOAD_SETTINGS_FILE, "r", encoding="utf-8") as file:
+            data = json.load(file)
+        chat_id = data.get("upload_chat_id")
+        return {"upload_chat_id": int(chat_id) if chat_id is not None else None}
+    except FileNotFoundError:
+        return {"upload_chat_id": None}
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        log.exception("Could not read upload settings; using private-chat uploads")
+        return {"upload_chat_id": None}
+
+
+def _save_upload_settings(chat_id):
+    directory = os.path.dirname(os.path.abspath(UPLOAD_SETTINGS_FILE))
+    os.makedirs(directory, exist_ok=True)
+    fd, temp_path = tempfile.mkstemp(prefix=".upload-settings-", dir=directory, text=True)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as file:
+            json.dump({"upload_chat_id": chat_id}, file)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temp_path, UPLOAD_SETTINGS_FILE)
+    finally:
+        if os.path.exists(temp_path):
+            os.unlink(temp_path)
+
+
+def _is_owner(update: Update) -> bool:
+    owner_id = os.getenv("OWNER_ID", "").strip()
+    return bool(
+        owner_id and update.effective_user
+        and str(update.effective_user.id) == owner_id
+        and update.effective_chat and update.effective_chat.type == "private"
+    )
 
 
 def _progress_bar(current: int, total: int) -> str:
@@ -164,7 +204,9 @@ async def post_init(application: Application):
     await client.start()
     application.bot_data["wzgram"] = client
     application.bot_data["progress"] = {}
-    log.info("WZGram MTProto uploader connected and ready")
+    application.bot_data["upload_settings"] = _load_upload_settings()
+    log.info("WZGram MTProto uploader connected and ready; upload target=%s",
+             application.bot_data["upload_settings"].get("upload_chat_id") or "source private chat")
 
 
 async def post_shutdown(application: Application):
@@ -179,8 +221,62 @@ async def post_shutdown(application: Application):
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "Send a WatchHentai series or episode URL to process it.\n\n"
-        "Commands:\n/series [page] — browse the series index\n/start — show this help"
+        "Commands:\n/series [page] — browse the series index\n"
+        "/setchannel @channel — set the upload channel (owner only)\n"
+        "/setchannel — show current upload destination\n"
+        "/clearchannel — return uploads to the sending private chat\n"
+        "/start — show this help"
     )
+
+
+async def set_channel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _is_owner(update):
+        await update.message.reply_text("This command is available only to the configured owner in private chat.")
+        return
+    settings = context.application.bot_data.get("upload_settings", {"upload_chat_id": None})
+    if not context.args:
+        chat_id = settings.get("upload_chat_id")
+        if chat_id is None:
+            await update.message.reply_text("Upload destination: the private chat where you send the URL.")
+        else:
+            try:
+                target = await context.bot.get_chat(chat_id)
+                label = f"@{target.username}" if target.username else (target.title or str(chat_id))
+                await update.message.reply_text(f"Current upload channel: {label} ({chat_id})")
+            except Exception:
+                await update.message.reply_text(f"Configured upload channel ID: {chat_id}")
+        return
+
+    target_ref = context.args[0].strip()
+    try:
+        target = await context.bot.get_chat(target_ref)
+        member = await context.bot.get_chat_member(target.id, context.bot.id)
+        if target.type != "channel":
+            raise ValueError("That destination is not a channel.")
+        if member.status not in ("administrator", "creator") or not getattr(member, "can_post_messages", False):
+            raise ValueError("Add the bot as a channel administrator with permission to post messages.")
+        _save_upload_settings(target.id)
+        settings["upload_chat_id"] = target.id
+        context.application.bot_data["upload_settings"] = settings
+        label = f"@{target.username}" if target.username else (target.title or str(target.id))
+        await update.message.reply_text(f"✅ Upload channel set to {label}. New videos will be sent there.")
+    except Exception as exc:
+        await update.message.reply_text(f"Could not set that channel: {html.escape(str(exc)[:300])}")
+
+
+async def clear_channel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _is_owner(update):
+        await update.message.reply_text("This command is available only to the configured owner in private chat.")
+        return
+    settings = context.application.bot_data.setdefault("upload_settings", {"upload_chat_id": None})
+    settings["upload_chat_id"] = None
+    _save_upload_settings(None)
+    await update.message.reply_text("✅ Upload destination cleared. Videos will go to the private chat where you send the URL.")
+
+
+def _upload_destination(application, source_chat_id: int) -> int:
+    settings = application.bot_data.get("upload_settings", {})
+    return int(settings.get("upload_chat_id") or source_chat_id)
 
 
 async def show_series_index(update: Update, page: int = 1):
@@ -340,7 +436,8 @@ async def series_download_callback(update: Update, context: ContextTypes.DEFAULT
     context.user_data["series_running"] = True
     context.user_data.pop("pending_series", None)
     episodes = pending["episodes"]
-    chat_id = update.effective_chat.id
+    source_chat_id = update.effective_chat.id
+    chat_id = _upload_destination(context.application, source_chat_id)
     successes, failures = [], []
     client = context.application.bot_data["wzgram"]
     try:
@@ -394,8 +491,9 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     status = await update.message.reply_text("Preparing episode…")
     client = context.application.bot_data["wzgram"]
+    upload_chat_id = _upload_destination(context.application, update.effective_chat.id)
     ok, title, error = await process_episode(
-        client, update.effective_chat.id, {"url": url}, status, context.application
+        client, upload_chat_id, {"url": url}, status, context.application
     )
     if not ok:
         log.warning("Single episode failed: %s", error)
@@ -411,6 +509,8 @@ def main():
     )
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("series", series_command))
+    app.add_handler(CommandHandler("setchannel", set_channel_command))
+    app.add_handler(CommandHandler("clearchannel", clear_channel_command))
     app.add_handler(CallbackQueryHandler(series_download_callback, pattern=r"^series:(all|cancel)$"))
     app.add_handler(CallbackQueryHandler(progress_refresh_callback, pattern=r"^progress:refresh$"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_url))
