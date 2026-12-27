@@ -38,7 +38,7 @@ Send an individual `/series/...` URL to inspect its episode list. The bot shows 
 - The default maximum is 1,900 MB to leave a margin below the 2 GB upload ceiling. Change `MAX_FILE_SIZE_MB` if needed, without exceeding the Telegram account/client limit.
 - Uploads are serialized: only one video is sent at a time. The owner can set a persistent upload channel with `/setchannel @channel`; the setting is stored in the ignored local `upload_settings.json` file. The bot must be an administrator in that channel with permission to post. `/clearchannel` restores private-chat delivery.
 - Download and Telegram upload progress are shown with a block progress bar, byte counts, and percentage when the transport reports a total size.
-- Progress messages automatically refresh every 10 seconds and include a manual Refresh button.
+- Progress messages automatically refresh every 10 seconds and include manual Refresh and Cancel buttons. Cancel stops the active download or upload at the next transfer callback, cleans up the temporary file, and prevents the remaining episodes in a series batch from starting. Only the user who started the job can cancel it.
 - The WZGram client is started with the bot and stopped during shutdown.
 - `WZGRAM_PROXY` is optional; it supports `socks4://`, `socks5://`, and `http://` proxy URLs, including proxy authentication.
 - Temporary video files are deleted only after Telegram confirms a successful upload. Failed uploads retain the file for troubleshooting.
