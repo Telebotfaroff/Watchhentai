@@ -13,6 +13,10 @@ class DownloadError(RuntimeError):
     pass
 
 
+class ProcessCancelled(RuntimeError):
+    pass
+
+
 def _safe_filename(title: str) -> str:
     name = re.sub(r"[\\\\/:*?\"<>|]+", "_", title).strip(" ._")
     return (name[:150] or "watchhentai-video") + ".mp4"
@@ -64,8 +68,19 @@ def _download(url: str, output_dir: str, referer: str = "", title: str = "watchh
                         "url": url, "final_url": response.url,
                         "content_type": content_type, "size": downloaded,
                     }
+        except ProcessCancelled:
+            target.unlink(missing_ok=True)
+            try:
+                job_dir.rmdir()
+            except OSError:
+                pass
+            raise
         except DownloadError:
             target.unlink(missing_ok=True)
+            try:
+                job_dir.rmdir()
+            except OSError:
+                pass
             raise
         except (requests.RequestException, OSError) as exc:
             last_error = exc
