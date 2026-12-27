@@ -2,10 +2,13 @@ import asyncio
 import html
 import logging
 import os
+import time
+from urllib.parse import urlparse
 
 from dotenv import load_dotenv
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatAction
+from telegram.error import BadRequest
 from telegram.ext import (
     Application, CallbackQueryHandler, CommandHandler, ContextTypes,
     MessageHandler, filters,
@@ -21,12 +24,110 @@ logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s", le
 log = logging.getLogger("watchhentai")
 
 MAX_SERIES_EPISODES = 40
+PROGRESS_REFRESH_SECONDS = 10
+BAR_WIDTH = 12
+
+
+def _progress_bar(current: int, total: int) -> str:
+    if total <= 0:
+        return "░" * BAR_WIDTH
+    filled = max(0, min(BAR_WIDTH, int(BAR_WIDTH * current / total)))
+    return "█" * filled + "░" * (BAR_WIDTH - filled)
+
+
+def _format_bytes(value: int) -> str:
+    value = max(0, int(value))
+    if value >= 1024 ** 3:
+        return f"{value / (1024 ** 3):.2f} GB"
+    return f"{value / (1024 ** 2):.1f} MB"
+
+
+class ProgressReporter:
+    def __init__(self, message, title: str, batch_label: str = ""):
+        self.message = message
+        self.title = title
+        self.batch_label = batch_label
+        self.phase = "Preparing"
+        self.current = 0
+        self.total = 0
+        self.started = time.monotonic()
+        self.updated = self.started
+        self.lock = asyncio.Lock()
+        self.refresh_task = None
+        self.closed = False
+
+    def set(self, phase: str, current: int = 0, total: int = 0):
+        self.phase = phase
+        self.current = max(0, int(current or 0))
+        self.total = max(0, int(total or 0))
+        self.updated = time.monotonic()
+
+    def render(self) -> str:
+        lines = []
+        if self.batch_label:
+            lines.append(f"<b>{html.escape(self.batch_label)}</b>")
+        lines.append(f"<b>{html.escape(self.title)}</b>")
+        lines.append(f"<b>{html.escape(self.phase)}</b>")
+        if self.total > 0:
+            percent = min(100, int(self.current * 100 / self.total))
+            lines.append(f"<code>{_progress_bar(self.current, self.total)}</code>  <b>{percent}%</b>")
+            lines.append(f"{_format_bytes(self.current)} / {_format_bytes(self.total)}")
+        else:
+            lines.append(f"<code>{_progress_bar(0, 0)}</code>  Waiting for progress data…")
+        lines.append(f"<i>Auto-refresh: every {PROGRESS_REFRESH_SECONDS}s</i>")
+        return "\n".join(lines)
+
+    def keyboard(self):
+        return InlineKeyboardMarkup([[
+            InlineKeyboardButton("↻ Refresh", callback_data="progress:refresh")
+        ]])
+
+    async def refresh(self):
+        if self.closed:
+            return
+        async with self.lock:
+            try:
+                await self.message.edit_text(
+                    self.render(), parse_mode="HTML", reply_markup=self.keyboard()
+                )
+            except BadRequest as exc:
+                if "Message is not modified" not in str(exc):
+                    log.debug("Progress message edit skipped: %s", exc)
+            except Exception:
+                log.exception("Could not refresh progress message")
+
+    async def run_auto_refresh(self):
+        try:
+            while not self.closed:
+                await asyncio.sleep(PROGRESS_REFRESH_SECONDS)
+                await self.refresh()
+        except asyncio.CancelledError:
+            pass
+
+    def start(self):
+        if self.refresh_task is None:
+            self.refresh_task = asyncio.create_task(self.run_auto_refresh())
+
+    async def finish(self, text: str):
+        self.closed = True
+        if self.refresh_task:
+            self.refresh_task.cancel()
+            try:
+                await self.refresh_task
+            except asyncio.CancelledError:
+                pass
+        async with self.lock:
+            try:
+                await self.message.edit_text(text, parse_mode="HTML", reply_markup=None)
+            except Exception:
+                log.exception("Could not finalize progress message")
 
 
 async def post_init(application: Application):
     client = create_uploader()
     await client.start()
     application.bot_data["wzgram"] = client
+    application.bot_data["progress"] = {}
     log.info("WZGram MTProto uploader connected and ready")
 
 
@@ -89,23 +190,18 @@ async def show_series_details(update: Update, context: ContextTypes.DEFAULT_TYPE
 
         selected = episodes[:MAX_SERIES_EPISODES]
         context.user_data["pending_series"] = {
-            "title": data["title"],
-            "url": data["url"],
-            "episodes": selected,
+            "title": data["title"], "url": data["url"], "episodes": selected,
         }
-        lines = [
-            f"<b>{html.escape(data['title'])}</b>",
-            f"Found <b>{len(episodes)}</b> episode(s).",
-        ]
+        lines = [f"<b>{html.escape(data['title'])}</b>", f"Found <b>{len(episodes)}</b> episode(s)."]
         if len(episodes) > MAX_SERIES_EPISODES:
             lines.append(f"Only the first {MAX_SERIES_EPISODES} episodes can be queued in one batch.")
-        lines.extend(["", "Episodes:"])
+        lines.append("")
         for index, episode in enumerate(selected, 1):
             lines.append(
                 f'{index}. <a href="{html.escape(episode["url"], quote=True)}">'
                 f'{html.escape(episode["title"])}</a>'
             )
-        lines.extend(["", "Choose Download All to process them one at a time."])
+        lines.append("\nChoose Download All to process them sequentially.")
         keyboard = InlineKeyboardMarkup([[
             InlineKeyboardButton(f"Download All ({len(selected)})", callback_data="series:all"),
             InlineKeyboardButton("Cancel", callback_data="series:cancel"),
@@ -119,24 +215,43 @@ async def show_series_details(update: Update, context: ContextTypes.DEFAULT_TYPE
         await status.edit_text(f"Could not read this series: {str(exc)[:300]}")
 
 
-async def process_episode(client, chat_id: int, episode: dict, status, index=None, total=None):
+async def process_episode(client, chat_id: int, episode: dict, status, application, index=None, total=None):
     downloaded_path = None
     title = episode.get("title") or "WatchHentai episode"
     url = episode["url"]
-    prefix = f"[{index}/{total}] " if index is not None else ""
+    batch_label = f"Episode {index}/{total}" if index is not None else ""
+    reporter = ProgressReporter(status, title, batch_label)
+    progress_map = application.bot_data["progress"]
+    progress_map[status.message_id] = reporter
+    reporter.start()
     try:
-        await status.edit_text(f"{prefix}Reading episode metadata…\n{html.escape(title)}")
+        reporter.set("Reading episode metadata")
+        await reporter.refresh()
         metadata = await asyncio.to_thread(scrape_page_metadata, url)
         title = metadata["title"] or title
-        await status.edit_text(f"{prefix}Resolving Download button…\n{html.escape(title)}")
+        reporter.title = title
+        reporter.set("Resolving website Download button")
+        await reporter.refresh()
         download_url = await asyncio.to_thread(extract_download_url, url)
-        await status.edit_text(f"{prefix}Downloading…\n{html.escape(title)}")
+
+        loop = asyncio.get_running_loop()
+        last_download_update = [0.0]
+
+        def on_download_progress(current, expected):
+            reporter.set("Downloading", current, expected)
+            now = time.monotonic()
+            if now - last_download_update[0] >= 1.0 or (expected and current >= expected):
+                last_download_update[0] = now
+                loop.call_soon_threadsafe(
+                    lambda: asyncio.create_task(reporter.refresh())
+                )
+
+        reporter.set("Downloading", 0, 0)
+        await reporter.refresh()
         await status.get_bot().send_chat_action(chat_id, ChatAction.UPLOAD_VIDEO)
         downloaded_path, _info = await download_video(
-            download_url,
-            os.getenv("DOWNLOAD_DIR", "downloads"),
-            referer=url,
-            title=title,
+            download_url, os.getenv("DOWNLOAD_DIR", "downloads"),
+            referer=url, title=title, progress_callback=on_download_progress,
         )
         size = file_size_mb(downloaded_path)
         max_size = float(os.getenv("MAX_FILE_SIZE_MB", "1900"))
@@ -144,16 +259,39 @@ async def process_episode(client, chat_id: int, episode: dict, status, index=Non
             raise DownloadError(
                 f"Downloaded file is {size:.1f} MB; configured limit is {max_size:.0f} MB."
             )
-        await status.edit_text(
-            f"{prefix}Downloaded ({size:.1f} MB). Uploading through WZGram…\n"
-            f"{html.escape(title)}"
+
+        def on_upload_progress(current, expected):
+            reporter.set("Uploading to Telegram", current, expected)
+
+        reporter.set("Preparing Telegram upload", 0, os.path.getsize(downloaded_path))
+        await reporter.refresh()
+        await upload_video(
+            client, chat_id, downloaded_path, title, url,
+            progress=on_upload_progress,
         )
-        await upload_video(client, chat_id, downloaded_path, title, url)
         cleanup_download(downloaded_path)
+        await reporter.finish(
+            f"✅ <b>Uploaded successfully</b>\n{html.escape(title)}"
+        )
         return True, title, None
     except Exception as exc:
         log.exception("Episode processing failed: %s", url)
+        await reporter.finish(
+            f"❌ <b>Episode failed</b>\n{html.escape(title)}\n{html.escape(str(exc)[:500])}"
+        )
         return False, title, str(exc)[:350]
+    finally:
+        progress_map.pop(status.message_id, None)
+
+
+async def progress_refresh_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer("Progress refreshed")
+    reporter = context.application.bot_data.get("progress", {}).get(query.message.message_id)
+    if reporter:
+        await reporter.refresh()
+    else:
+        await query.edit_message_reply_markup(reply_markup=None)
 
 
 async def series_download_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -175,8 +313,7 @@ async def series_download_callback(update: Update, context: ContextTypes.DEFAULT
     context.user_data.pop("pending_series", None)
     episodes = pending["episodes"]
     chat_id = update.effective_chat.id
-    successes = []
-    failures = []
+    successes, failures = [], []
     client = context.application.bot_data["wzgram"]
     try:
         await query.edit_message_text(
@@ -186,15 +323,13 @@ async def series_download_callback(update: Update, context: ContextTypes.DEFAULT
         )
         for index, episode in enumerate(episodes, 1):
             ok, title, error = await process_episode(
-                client, chat_id, episode, query.message, index=index, total=len(episodes)
+                client, chat_id, episode, query.message, context.application,
+                index=index, total=len(episodes),
             )
-            if ok:
-                successes.append(title)
-            else:
-                failures.append((title, error))
+            (successes if ok else failures).append(title if ok else (title, error))
 
         lines = [
-            f"<b>Series batch finished: {html.escape(pending['title'])}</b>",
+            f"🏁 <b>Series batch finished: {html.escape(pending['title'])}</b>",
             f"Successful: <b>{len(successes)}</b> / {len(episodes)}",
             f"Failed: <b>{len(failures)}</b> / {len(episodes)}",
         ]
@@ -203,11 +338,8 @@ async def series_download_callback(update: Update, context: ContextTypes.DEFAULT
             lines.extend(f"• {html.escape(title)}" for title in successes[:20])
         if failures:
             lines.extend(["", "<b>Failed</b>"])
-            lines.extend(
-                f"• {html.escape(title)} — {html.escape(error)}"
-                for title, error in failures[:20]
-            )
-        await query.message.edit_text("\n".join(lines), parse_mode="HTML")
+            lines.extend(f"• {html.escape(title)} — {html.escape(error)}" for title, error in failures[:20])
+        await query.message.edit_text("\n".join(lines), parse_mode="HTML", reply_markup=None)
     except Exception:
         log.exception("Series batch failed unexpectedly")
         await query.message.edit_text(
@@ -228,25 +360,17 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if is_series_index(url):
         await show_series_index(update)
         return
-    if urlparse_path(url).startswith("/series/"):
+    if urlparse(url).path.startswith("/series/"):
         await show_series_details(update, context, url)
         return
 
     status = await update.message.reply_text("Preparing episode…")
     client = context.application.bot_data["wzgram"]
-    ok, title, error = await process_episode(client, update.effective_chat.id, {"url": url}, status)
-    if ok:
-        await status.edit_text(f"Uploaded successfully through WZGram: {html.escape(title)}")
-    else:
-        await status.edit_text(
-            f"Could not complete this episode.\n{html.escape(error or 'Unknown error')}"
-            "\nThe temporary file, if any, was kept for troubleshooting."
-        )
-
-
-def urlparse_path(url: str) -> str:
-    from urllib.parse import urlparse
-    return urlparse(url).path
+    ok, title, error = await process_episode(
+        client, update.effective_chat.id, {"url": url}, status, context.application
+    )
+    if not ok:
+        log.warning("Single episode failed: %s", error)
 
 
 def main():
@@ -254,15 +378,13 @@ def main():
     if not token or token == "YOUR_TELEGRAM_BOT_TOKEN":
         raise RuntimeError("Set BOT_TOKEN in your environment.")
     app = (
-        Application.builder()
-        .token(token)
-        .post_init(post_init)
-        .post_shutdown(post_shutdown)
-        .build()
+        Application.builder().token(token)
+        .post_init(post_init).post_shutdown(post_shutdown).build()
     )
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("series", series_command))
     app.add_handler(CallbackQueryHandler(series_download_callback, pattern=r"^series:(all|cancel)$"))
+    app.add_handler(CallbackQueryHandler(progress_refresh_callback, pattern=r"^progress:refresh$"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_url))
     log.info("WatchHentai bot starting")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
