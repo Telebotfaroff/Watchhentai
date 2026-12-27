@@ -28,7 +28,6 @@ def _clean_title(anchor) -> str:
 
 
 def scrape_series_page(page: int = 1) -> dict:
-    """Return series cards and pagination metadata from /series/."""
     if page < 1 or page > 500:
         raise ValueError("Page must be between 1 and 500.")
 
@@ -37,7 +36,6 @@ def scrape_series_page(page: int = 1) -> dict:
     results = []
     seen = set()
 
-    # The site renders series cards as links to individual series pages.
     for anchor in soup.select("a[href]"):
         href = urljoin(url, anchor.get("href", ""))
         parsed = urlparse(href)
@@ -48,33 +46,45 @@ def scrape_series_page(page: int = 1) -> dict:
             continue
         if re.search(r"/(page|genre|year|letter)/", path):
             continue
-
         title = _clean_title(anchor)
         if not title or len(title) < 2 or href in seen:
             continue
-
-        # Avoid navigation links and taxonomy links.
         if anchor.find_parent(["nav", "header", "footer"]):
             continue
-
         seen.add(href)
         results.append({"title": title[:180], "url": href})
 
-    # Pagination text is used as a fallback; don't assume the site's page count.
     page_text = soup.get_text(" ", strip=True)
     match = re.search(r"Page\s+\d+\s+of\s+(\d+)", page_text, re.I)
     total_pages = int(match.group(1)) if match else None
+    return {"page": page, "total_pages": total_pages, "series": results[:60], "source_url": url}
 
-    return {
-        "page": page,
-        "total_pages": total_pages,
-        "series": results[:60],
-        "source_url": url,
-    }
+
+def scrape_series_details(url: str) -> dict:
+    """Extract a series title and its episode links from a series page."""
+    url = parse_watchhentai_url(url)
+    if not urlparse(url).path.startswith("/series/"):
+        raise ValueError("That URL is not an individual series page.")
+
+    soup = fetch_soup(url)
+    heading = soup.find("h1")
+    title = heading.get_text(" ", strip=True) if heading else (soup.title.get_text(" ", strip=True) if soup.title else "Series")
+    episodes = []
+    seen = set()
+
+    # The site's episode list links point to /videos/ pages.
+    for anchor in soup.select('a[href*="/videos/"]'):
+        episode_url = urljoin(url, anchor.get("href", ""))
+        label = _clean_title(anchor)
+        if episode_url in seen or not label:
+            continue
+        seen.add(episode_url)
+        episodes.append({"title": label[:180], "url": episode_url})
+
+    return {"title": title[:220], "url": url, "episodes": episodes}
 
 
 def scrape_page_metadata(url: str) -> dict:
-    """Extract basic metadata from an individual series or episode page."""
     url = parse_watchhentai_url(url)
     soup = fetch_soup(url)
 
@@ -90,7 +100,6 @@ def scrape_page_metadata(url: str) -> dict:
 
     description = soup.find("meta", attrs={"name": "description"})
     image = soup.find("meta", property="og:image")
-
     return {
         "title": title[:250],
         "description": (description.get("content", "") if description else "")[:700],
