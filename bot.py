@@ -234,17 +234,9 @@ async def process_episode(client, chat_id: int, episode: dict, status, applicati
         await reporter.refresh()
         download_url = await asyncio.to_thread(extract_download_url, url)
 
-        loop = asyncio.get_running_loop()
-        last_download_update = [0.0]
-
         def on_download_progress(current, expected):
+            # Update in-memory progress; the reporter edits Telegram every 10 seconds.
             reporter.set("Downloading", current, expected)
-            now = time.monotonic()
-            if now - last_download_update[0] >= 1.0 or (expected and current >= expected):
-                last_download_update[0] = now
-                loop.call_soon_threadsafe(
-                    lambda: asyncio.create_task(reporter.refresh())
-                )
 
         reporter.set("Downloading", 0, 0)
         await reporter.refresh()
