@@ -38,7 +38,7 @@ async def upload_video(
             f"{max_bytes / 1_000_000:.0f} MB."
         )
 
-    caption = f'<b>{title}</b>\\n\\n<a href="{source_url}">Source page</a>'
+    caption = f'<b>{title}</b>' + chr(10) * 2 + f'<a href="{source_url}">Source page</a>'
     log.info("Uploading %s (%.1f MB) through WZGram MTProto", title, size / 1_000_000)
     async with _upload_lock:
         return await client.send_video(
