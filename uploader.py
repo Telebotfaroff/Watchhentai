@@ -1,16 +1,48 @@
-from telegram import Bot
+import logging
+import os
+
+from wzgram import Client
+
+log = logging.getLogger("watchhentai.uploader")
 
 
-async def upload_video(bot: Bot, chat_id: int, video_path: str, title: str, source_url: str):
-    caption = f"<b>{title}</b>\n\n<a href=\"{source_url}\">Source page</a>"
-    with open(video_path, "rb") as video:
-        return await bot.send_video(
-            chat_id=chat_id,
-            video=video,
-            caption=caption[:1024],
-            parse_mode="HTML",
-            supports_streaming=True,
-            read_timeout=300,
-            write_timeout=300,
-            connect_timeout=30,
+def create_uploader() -> Client:
+    required = ("API_ID", "API_HASH", "BOT_TOKEN")
+    missing = [name for name in required if not os.getenv(name, "").strip()]
+    if missing:
+        raise RuntimeError("Missing WZGram credentials: " + ", ".join(missing))
+
+    return Client(
+        os.getenv("WZGRAM_SESSION_NAME", "watchhentai_wzgram"),
+        api_id=int(os.environ["API_ID"]),
+        api_hash=os.environ["API_HASH"],
+        bot_token=os.environ["BOT_TOKEN"],
+        no_updates=True,
+    )
+
+
+async def upload_video(
+    client: Client,
+    chat_id: int,
+    video_path: str,
+    title: str,
+    source_url: str,
+):
+    caption = f"<b>{title}</b>\\n\\n<a href=\"{source_url}\">Source page</a>"
+    size = os.path.getsize(video_path)
+    # Keep a small margin below Telegram's 2 GB MTProto bot upload ceiling.
+    max_bytes = int(float(os.getenv("MAX_FILE_SIZE_MB", "1900")) * 1_000_000)
+    if size > max_bytes:
+        raise ValueError(
+            f"File is {size / 1_000_000:.1f} MB; configured upload limit is "
+            f"{max_bytes / 1_000_000:.0f} MB."
         )
+
+    log.info("Uploading %s (%.1f MB) through WZGram MTProto", title, size / 1_000_000)
+    return await client.send_video(
+        chat_id=chat_id,
+        video=video_path,
+        caption=caption[:1024],
+        parse_mode="html",
+        supports_streaming=True,
+    )
