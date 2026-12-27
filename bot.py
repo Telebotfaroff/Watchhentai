@@ -9,7 +9,7 @@ from telegram.constants import ChatAction
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
 from downloader import DownloadError, cleanup_download, download_video, file_size_mb
-from scraper import scrape_page_metadata, scrape_series_details, scrape_series_page
+from scraper import extract_download_url, scrape_page_metadata, scrape_series_details, scrape_series_page
 from uploader import upload_video
 from url_parser import is_series_index, parse_watchhentai_url
 
@@ -90,9 +90,16 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         metadata = await asyncio.to_thread(scrape_page_metadata, url)
         title = metadata["title"]
-        await status.edit_text(f"Found: {title}\nTrying to download…")
+        await status.edit_text(f"Found: {title}\nResolving the website Download button…")
+        download_url = await asyncio.to_thread(extract_download_url, url)
+        await status.edit_text(f"Download link found. Downloading {title}…")
         await context.bot.send_chat_action(update.effective_chat.id, ChatAction.UPLOAD_VIDEO)
-        downloaded_path, info = await download_video(url, os.getenv("DOWNLOAD_DIR", "downloads"))
+        downloaded_path, info = await download_video(
+            download_url,
+            os.getenv("DOWNLOAD_DIR", "downloads"),
+            referer=url,
+            title=title,
+        )
         size = file_size_mb(downloaded_path)
         max_size = float(os.getenv("MAX_FILE_SIZE_MB", "1950"))
         if size > max_size:
