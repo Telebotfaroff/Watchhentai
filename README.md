@@ -11,7 +11,7 @@ A Python Telegram bot with four parts:
 
 1. Create a Telegram bot with BotFather and copy its token.
 2. Obtain Telegram API credentials (`API_ID` and `API_HASH`) from `my.telegram.org`.
-3. Copy `.env.example` to `.env` and set `BOT_TOKEN`, `API_ID`, and `API_HASH`.
+3. Copy `.env.example` to `.env` and set `BOT_TOKEN`, `API_ID`, and `API_HASH`. Set `WZGRAM_PROXY` only if your host needs an HTTP, SOCKS4, or SOCKS5 proxy for Telegram MTProto.
 4. Install Python 3.11+.
 5. Install dependencies: `pip install -r requirements.txt`
 6. Run: `python bot.py`
@@ -31,6 +31,7 @@ Send a supported WatchHentai series or episode URL to inspect it. For an episode
 - Uploads use WZGram's MTProto client, not the Telegram Bot API `send_video` method.
 - The default maximum is 1,900 MB to leave a margin below the 2 GB upload ceiling. Change `MAX_FILE_SIZE_MB` if needed, without exceeding the Telegram account/client limit.
 - The WZGram client is started with the bot and stopped during shutdown.
+- `WZGRAM_PROXY` is optional; it supports `socks4://`, `socks5://`, and `http://` proxy URLs, including proxy authentication.
 - Temporary files are deleted only after Telegram confirms a successful upload. Failed uploads retain the file for troubleshooting.
 
 ## Notes
