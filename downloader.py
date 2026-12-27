@@ -4,7 +4,7 @@ import re
 import time
 import uuid
 from pathlib import Path
-from urllib.parse import unquote, urlparse
+from urllib.parse import urlparse
 
 import requests
 
@@ -18,7 +18,8 @@ def _safe_filename(title: str) -> str:
     return (name[:150] or "watchhentai-video") + ".mp4"
 
 
-def _download(url: str, output_dir: str, referer: str = "", title: str = "watchhentai-video") -> tuple[str, dict]:
+def _download(url: str, output_dir: str, referer: str = "", title: str = "watchhentai-video",
+              progress_callback=None) -> tuple[str, dict]:
     Path(output_dir).mkdir(parents=True, exist_ok=True)
     job_dir = Path(output_dir) / uuid.uuid4().hex
     job_dir.mkdir(parents=True, exist_ok=True)
@@ -43,12 +44,16 @@ def _download(url: str, output_dir: str, referer: str = "", title: str = "watchh
                         raise DownloadError("The Download URL returned an HTML page instead of a video.")
                     expected_size = int(response.headers.get("Content-Length") or 0)
                     downloaded = 0
+                    if progress_callback:
+                        progress_callback(0, expected_size)
                     with target.open("wb") as output:
                         for chunk in response.iter_content(chunk_size=1024 * 1024):
                             if not chunk:
                                 continue
                             output.write(chunk)
                             downloaded += len(chunk)
+                            if progress_callback:
+                                progress_callback(downloaded, expected_size)
                     if downloaded == 0:
                         raise DownloadError("The server returned an empty video file.")
                     if expected_size and downloaded != expected_size:
@@ -56,10 +61,8 @@ def _download(url: str, output_dir: str, referer: str = "", title: str = "watchh
                             f"Incomplete download: received {downloaded} of {expected_size} bytes."
                         )
                     return str(target), {
-                        "url": url,
-                        "final_url": response.url,
-                        "content_type": content_type,
-                        "size": downloaded,
+                        "url": url, "final_url": response.url,
+                        "content_type": content_type, "size": downloaded,
                     }
         except DownloadError:
             target.unlink(missing_ok=True)
@@ -78,9 +81,12 @@ def _download(url: str, output_dir: str, referer: str = "", title: str = "watchh
 
 
 async def download_video(
-    url: str, output_dir: str, referer: str = "", title: str = "watchhentai-video"
+    url: str, output_dir: str, referer: str = "", title: str = "watchhentai-video",
+    progress_callback=None,
 ) -> tuple[str, dict]:
-    return await asyncio.to_thread(_download, url, output_dir, referer, title)
+    return await asyncio.to_thread(
+        _download, url, output_dir, referer, title, progress_callback
+    )
 
 
 def cleanup_download(path: str) -> None:
