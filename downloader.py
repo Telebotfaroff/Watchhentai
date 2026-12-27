@@ -1,48 +1,86 @@
 import asyncio
 import os
-from pathlib import Path
+import re
+import time
 import uuid
+from pathlib import Path
+from urllib.parse import unquote, urlparse
 
-from yt_dlp import YoutubeDL
+import requests
 
 
 class DownloadError(RuntimeError):
     pass
 
 
-def _download(url: str, output_dir: str) -> tuple[str, dict]:
+def _safe_filename(title: str) -> str:
+    name = re.sub(r"[\\\\/:*?\"<>|]+", "_", title).strip(" ._")
+    return (name[:150] or "watchhentai-video") + ".mp4"
+
+
+def _download(url: str, output_dir: str, referer: str = "", title: str = "watchhentai-video") -> tuple[str, dict]:
     Path(output_dir).mkdir(parents=True, exist_ok=True)
     job_dir = Path(output_dir) / uuid.uuid4().hex
     job_dir.mkdir(parents=True, exist_ok=True)
+    target = job_dir / _safe_filename(title)
 
-    options = {
-        "outtmpl": str(job_dir / "%(title).160B-%(id)s.%(ext)s"),
-        "format": "best[ext=mp4]/best",
-        "merge_output_format": "mp4",
-        "noplaylist": True,
-        "retries": 3,
-        "fragment_retries": 3,
-        "quiet": True,
-        "no_warnings": True,
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Accept": "video/mp4,video/*,application/octet-stream;q=0.9,*/*;q=0.8",
     }
+    if referer:
+        headers["Referer"] = referer
+        headers["Origin"] = f"{urlparse(referer).scheme}://{urlparse(referer).netloc}"
+
+    last_error = None
+    for attempt in range(3):
+        try:
+            with requests.Session() as session:
+                with session.get(url, headers=headers, stream=True, allow_redirects=True, timeout=(20, 90)) as response:
+                    response.raise_for_status()
+                    content_type = (response.headers.get("Content-Type") or "").lower()
+                    if "text/html" in content_type:
+                        raise DownloadError("The Download URL returned an HTML page instead of a video.")
+                    expected_size = int(response.headers.get("Content-Length") or 0)
+                    downloaded = 0
+                    with target.open("wb") as output:
+                        for chunk in response.iter_content(chunk_size=1024 * 1024):
+                            if not chunk:
+                                continue
+                            output.write(chunk)
+                            downloaded += len(chunk)
+                    if downloaded == 0:
+                        raise DownloadError("The server returned an empty video file.")
+                    if expected_size and downloaded != expected_size:
+                        raise DownloadError(
+                            f"Incomplete download: received {downloaded} of {expected_size} bytes."
+                        )
+                    return str(target), {
+                        "url": url,
+                        "final_url": response.url,
+                        "content_type": content_type,
+                        "size": downloaded,
+                    }
+        except DownloadError:
+            target.unlink(missing_ok=True)
+            raise
+        except (requests.RequestException, OSError) as exc:
+            last_error = exc
+            target.unlink(missing_ok=True)
+            if attempt < 2:
+                time.sleep(attempt + 1)
 
     try:
-        with YoutubeDL(options) as ydl:
-            info = ydl.extract_info(url, download=True)
-            filename = ydl.prepare_filename(info)
-            final_path = Path(filename)
-            if not final_path.exists():
-                candidates = list(job_dir.glob("*"))
-                if not candidates:
-                    raise DownloadError("yt-dlp finished but no media file was created.")
-                final_path = candidates[0]
-            return str(final_path), info
-    except Exception as exc:
-        raise DownloadError(f"Could not download this page: {exc}") from exc
+        job_dir.rmdir()
+    except OSError:
+        pass
+    raise DownloadError(f"Direct HTTP download failed: {last_error}") from last_error
 
 
-async def download_video(url: str, output_dir: str) -> tuple[str, dict]:
-    return await asyncio.to_thread(_download, url, output_dir)
+async def download_video(
+    url: str, output_dir: str, referer: str = "", title: str = "watchhentai-video"
+) -> tuple[str, dict]:
+    return await asyncio.to_thread(_download, url, output_dir, referer, title)
 
 
 def cleanup_download(path: str) -> None:
