@@ -502,11 +502,15 @@ async def series_download_callback(update: Update, context: ContextTypes.DEFAULT
                 break
             (successes if ok else failures).append(title if ok else (title, error))
 
+        cancelled = len(successes) + len(failures) < len(episodes)
+        not_processed = len(episodes) - len(successes) - len(failures)
         lines = [
-            f"{'⛔ <b>Series batch cancelled:</b>' if len(successes) + len(failures) < len(episodes) else '🏁 <b>Series batch finished:'} {html.escape(pending['title'])}</b>",
-            f"Successful: <b>{len(successes)}</b> / {len(episodes)}",
-            f"Failed: <b>{len(failures)}</b> / {len(episodes)}",
+            f"{'⛔ <b>Series batch cancelled:</b>' if cancelled else '🏁 <b>Series batch finished:'} {html.escape(pending['title'])}</b>",
+            f"Successful: <b>{len(successes)}</b>",
+            f"Failed: <b>{len(failures)}</b>",
         ]
+        if cancelled:
+            lines.append(f"Cancelled / not started: <b>{not_processed}</b>")
         if successes:
             lines.extend(["", "<b>Uploaded</b>"])
             lines.extend(f"• {html.escape(title)}" for title in successes[:20])
