@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+from urllib.parse import unquote, urlparse
 
 from wzgram import Client
 
@@ -14,11 +15,31 @@ def create_uploader() -> Client:
     if missing:
         raise RuntimeError("Missing WZGram credentials: " + ", ".join(missing))
 
+    proxy = None
+    proxy_url = os.getenv("WZGRAM_PROXY", "").strip()
+    if proxy_url:
+        parsed = urlparse(proxy_url)
+        scheme = parsed.scheme.lower()
+        if scheme == "socks5h":
+            scheme = "socks5"
+        if scheme not in {"socks4", "socks5", "http"} or not parsed.hostname or not parsed.port:
+            raise RuntimeError("WZGRAM_PROXY must be a valid socks4://, socks5://, or http:// URL.")
+        proxy = {
+            "scheme": scheme,
+            "hostname": parsed.hostname,
+            "port": parsed.port,
+        }
+        if parsed.username:
+            proxy["username"] = unquote(parsed.username)
+        if parsed.password:
+            proxy["password"] = unquote(parsed.password)
+
     return Client(
         os.getenv("WZGRAM_SESSION_NAME", "watchhentai_wzgram"),
         api_id=int(os.environ["API_ID"]),
         api_hash=os.environ["API_HASH"],
         bot_token=os.environ["BOT_TOKEN"],
+        proxy=proxy,
         no_updates=True,
     )
 
