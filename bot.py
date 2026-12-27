@@ -5,6 +5,7 @@ import math
 import os
 import json
 import tempfile
+import threading
 import time
 from collections import deque
 from urllib.parse import urlparse
@@ -18,7 +19,7 @@ from telegram.ext import (
     MessageHandler, filters,
 )
 
-from downloader import DownloadError, cleanup_download, download_video, file_size_mb
+from downloader import DownloadError, ProcessCancelled, cleanup_download, download_video, file_size_mb
 from scraper import extract_download_url, scrape_page_metadata, scrape_series_details, scrape_series_page
 from uploader import create_uploader, upload_video
 from url_parser import is_series_index, parse_watchhentai_url
@@ -94,8 +95,10 @@ def _format_duration(seconds: float) -> str:
 
 
 class ProgressReporter:
-    def __init__(self, message, title: str, batch_label: str = ""):
+    def __init__(self, message, title: str, batch_label: str = "", requester_id=None):
         self.message = message
+        self.requester_id = requester_id
+        self.cancel_event = threading.Event()
         self.title = title
         self.batch_label = batch_label
         self.phase = "Preparing"
@@ -129,6 +132,10 @@ class ProgressReporter:
                 if elapsed > 0 and transferred >= 0:
                     self.speed_bps = transferred / elapsed
 
+    def check_cancelled(self):
+        if self.cancel_event.is_set():
+            raise ProcessCancelled("Cancelled by user")
+
     def render(self) -> str:
         lines = []
         if self.batch_label:
@@ -150,13 +157,16 @@ class ProgressReporter:
                 lines.append(f"Speed: <b>{speed}</b>  •  ETA: <b>{eta}</b>")
         else:
             lines.append(f"<code>{_progress_bar(0, 0)}</code>  Waiting for progress data…")
+        if self.cancel_event.is_set():
+            lines.append("<b>Cancellation requested… stopping safely.</b>")
         lines.append(f"<i>Auto-refresh: every {PROGRESS_REFRESH_SECONDS}s</i>")
         return "\n".join(lines)
 
     def keyboard(self):
-        return InlineKeyboardMarkup([[
-            InlineKeyboardButton("↻ Refresh", callback_data="progress:refresh")
-        ]])
+        buttons = [InlineKeyboardButton("↻ Refresh", callback_data="progress:refresh")]
+        if not self.cancel_event.is_set():
+            buttons.append(InlineKeyboardButton("✖ Cancel", callback_data="progress:cancel"))
+        return InlineKeyboardMarkup([buttons])
 
     async def refresh(self):
         if self.closed:
@@ -358,12 +368,12 @@ async def show_series_details(update: Update, context: ContextTypes.DEFAULT_TYPE
         await status.edit_text(f"Could not read this series: {str(exc)[:300]}")
 
 
-async def process_episode(client, chat_id: int, episode: dict, status, application, index=None, total=None):
+async def process_episode(client, chat_id: int, episode: dict, status, application, index=None, total=None, requester_id=None):
     downloaded_path = None
     title = episode.get("title") or "WatchHentai episode"
     url = episode["url"]
     batch_label = f"Episode {index}/{total}" if index is not None else ""
-    reporter = ProgressReporter(status, title, batch_label)
+    reporter = ProgressReporter(status, title, batch_label, requester_id=requester_id)
     progress_map = application.bot_data["progress"]
     progress_map[status.message_id] = reporter
     reporter.start()
@@ -371,13 +381,16 @@ async def process_episode(client, chat_id: int, episode: dict, status, applicati
         reporter.set("Reading episode metadata")
         await reporter.refresh()
         metadata = await asyncio.to_thread(scrape_page_metadata, url)
+        reporter.check_cancelled()
         title = metadata["title"] or title
         reporter.title = title
         reporter.set("Resolving website Download button")
         await reporter.refresh()
         download_url = await asyncio.to_thread(extract_download_url, url)
+        reporter.check_cancelled()
 
         def on_download_progress(current, expected):
+            reporter.check_cancelled()
             # Update in-memory progress; the reporter edits Telegram every 10 seconds.
             reporter.set("Downloading", current, expected)
 
@@ -396,19 +409,28 @@ async def process_episode(client, chat_id: int, episode: dict, status, applicati
             )
 
         def on_upload_progress(current, expected):
+            reporter.check_cancelled()
             reporter.set("Uploading to Telegram", current, expected)
 
         reporter.set("Preparing Telegram upload", 0, os.path.getsize(downloaded_path))
         await reporter.refresh()
+        reporter.check_cancelled()
         await upload_video(
             client, chat_id, downloaded_path, title, url,
             progress=on_upload_progress,
         )
+        reporter.check_cancelled()
         cleanup_download(downloaded_path)
         await reporter.finish(
             f"✅ <b>Uploaded successfully</b>\n{html.escape(title)}"
         )
         return True, title, None
+    except ProcessCancelled:
+        if downloaded_path:
+            cleanup_download(downloaded_path)
+        log.info("Episode processing cancelled by user: %s", url)
+        await reporter.finish(f"⛔ <b>Process cancelled</b>\n{html.escape(title)}")
+        return False, title, "Cancelled"
     except Exception as exc:
         log.exception("Episode processing failed: %s", url)
         await reporter.finish(
@@ -417,6 +439,20 @@ async def process_episode(client, chat_id: int, episode: dict, status, applicati
         return False, title, str(exc)[:350]
     finally:
         progress_map.pop(status.message_id, None)
+
+
+async def progress_cancel_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    reporter = context.application.bot_data.get("progress", {}).get(query.message.message_id)
+    if not reporter:
+        await query.answer("This process is no longer active.", show_alert=True)
+        return
+    if reporter.requester_id is not None and query.from_user.id != reporter.requester_id:
+        await query.answer("Only the person who started this process can cancel it.", show_alert=True)
+        return
+    reporter.cancel_event.set()
+    await query.answer("Cancellation requested. Stopping safely…")
+    await reporter.refresh()
 
 
 async def progress_refresh_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -460,12 +496,14 @@ async def series_download_callback(update: Update, context: ContextTypes.DEFAULT
         for index, episode in enumerate(episodes, 1):
             ok, title, error = await process_episode(
                 client, chat_id, episode, query.message, context.application,
-                index=index, total=len(episodes),
+                index=index, total=len(episodes), requester_id=update.effective_user.id,
             )
+            if error == "Cancelled":
+                break
             (successes if ok else failures).append(title if ok else (title, error))
 
         lines = [
-            f"🏁 <b>Series batch finished: {html.escape(pending['title'])}</b>",
+            f"{'⛔ <b>Series batch cancelled:</b>' if len(successes) + len(failures) < len(episodes) else '🏁 <b>Series batch finished:'} {html.escape(pending['title'])}</b>",
             f"Successful: <b>{len(successes)}</b> / {len(episodes)}",
             f"Failed: <b>{len(failures)}</b> / {len(episodes)}",
         ]
@@ -504,7 +542,8 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
     client = context.application.bot_data["wzgram"]
     upload_chat_id = _upload_destination(context.application, update.effective_chat.id)
     ok, title, error = await process_episode(
-        client, upload_chat_id, {"url": url}, status, context.application
+        client, upload_chat_id, {"url": url}, status, context.application,
+        requester_id=update.effective_user.id,
     )
     if not ok:
         log.warning("Single episode failed: %s", error)
@@ -524,6 +563,7 @@ def main():
     app.add_handler(CommandHandler("clearchannel", clear_channel_command))
     app.add_handler(CallbackQueryHandler(series_download_callback, pattern=r"^series:(all|cancel)$"))
     app.add_handler(CallbackQueryHandler(progress_refresh_callback, pattern=r"^progress:refresh$"))
+    app.add_handler(CallbackQueryHandler(progress_cancel_callback, pattern=r"^progress:cancel$"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_url))
     log.info("WatchHentai bot starting")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
