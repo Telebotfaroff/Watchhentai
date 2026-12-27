@@ -29,6 +29,7 @@ Send a supported WatchHentai series or episode URL to inspect it. For an episode
 ## Upload behavior
 
 - Uploads use WZGram's MTProto client, not the Telegram Bot API `send_video` method.
+- Before upload, FFmpeg extracts the real duration and frame dimensions and generates a JPEG thumbnail. These are passed to Telegram together with the original filename and streaming support.
 - The default maximum is 1,900 MB to leave a margin below the 2 GB upload ceiling. Change `MAX_FILE_SIZE_MB` if needed, without exceeding the Telegram account/client limit.
 - The WZGram client is started with the bot and stopped during shutdown.
 - `WZGRAM_PROXY` is optional; it supports `socks4://`, `socks5://`, and `http://` proxy URLs, including proxy authentication.
