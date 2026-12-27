@@ -1,9 +1,11 @@
+import asyncio
 import logging
 import os
 
 from wzgram import Client
 
 log = logging.getLogger("watchhentai.uploader")
+_upload_lock = asyncio.Lock()
 
 
 def create_uploader() -> Client:
@@ -28,9 +30,7 @@ async def upload_video(
     title: str,
     source_url: str,
 ):
-    caption = f"<b>{title}</b>\\n\\n<a href=\"{source_url}\">Source page</a>"
     size = os.path.getsize(video_path)
-    # Keep a small margin below Telegram's 2 GB MTProto bot upload ceiling.
     max_bytes = int(float(os.getenv("MAX_FILE_SIZE_MB", "1900")) * 1_000_000)
     if size > max_bytes:
         raise ValueError(
@@ -38,11 +38,13 @@ async def upload_video(
             f"{max_bytes / 1_000_000:.0f} MB."
         )
 
+    caption = f'<b>{title}</b>\\n\\n<a href="{source_url}">Source page</a>'
     log.info("Uploading %s (%.1f MB) through WZGram MTProto", title, size / 1_000_000)
-    return await client.send_video(
-        chat_id=chat_id,
-        video=video_path,
-        caption=caption[:1024],
-        parse_mode="html",
-        supports_streaming=True,
-    )
+    async with _upload_lock:
+        return await client.send_video(
+            chat_id=chat_id,
+            video=video_path,
+            caption=caption[:1024],
+            parse_mode="html",
+            supports_streaming=True,
+        )
