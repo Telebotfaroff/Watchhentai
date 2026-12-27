@@ -34,6 +34,8 @@ Send an individual `/series/...` URL to inspect its episode list. The bot shows 
 - Before upload, FFmpeg extracts the real duration and frame dimensions and generates a JPEG thumbnail. These are passed to Telegram together with the original filename and streaming support.
 - The default maximum is 1,900 MB to leave a margin below the 2 GB upload ceiling. Change `MAX_FILE_SIZE_MB` if needed, without exceeding the Telegram account/client limit.
 - Uploads are serialized: only one video is sent at a time.
+- Download and Telegram upload progress are shown with a block progress bar, byte counts, and percentage when the transport reports a total size.
+- Progress messages automatically refresh every 10 seconds and include a manual Refresh button.
 - The WZGram client is started with the bot and stopped during shutdown.
 - `WZGRAM_PROXY` is optional; it supports `socks4://`, `socks5://`, and `http://` proxy URLs, including proxy authentication.
 - Temporary video files are deleted only after Telegram confirms a successful upload. Failed uploads retain the file for troubleshooting.
