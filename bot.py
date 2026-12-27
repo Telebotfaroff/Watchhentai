@@ -233,36 +233,47 @@ async def set_channel_command(update: Update, context: ContextTypes.DEFAULT_TYPE
     if not _is_owner(update):
         await update.message.reply_text("This command is available only to the configured owner in private chat.")
         return
+
     settings = context.application.bot_data.get("upload_settings", {"upload_chat_id": None})
     if not context.args:
-        chat_id = settings.get("upload_chat_id")
-        if chat_id is None:
-            await update.message.reply_text("Upload destination: the private chat where you send the URL.")
+        replied = update.message.reply_to_message
+        origin = getattr(replied, "forward_origin", None) if replied else None
+        forwarded_chat = getattr(origin, "chat", None) if origin else None
+        if forwarded_chat is not None:
+            target_ref = str(forwarded_chat.id)
         else:
-            try:
-                target = await context.bot.get_chat(chat_id)
-                label = f"@{target.username}" if target.username else (target.title or str(chat_id))
-                await update.message.reply_text(f"Current upload channel: {label} ({chat_id})")
-            except Exception:
-                await update.message.reply_text(f"Configured upload channel ID: {chat_id}")
-        return
+            chat_id = settings.get("upload_chat_id")
+            if chat_id is None:
+                await update.message.reply_text(
+                    "Upload destination: the private chat where you send the URL.\n"
+                    "Set one with /setchannel @username or /setchannel -1001234567890.\n"
+                    "You can also forward a message from the channel, then reply to that forwarded message with /setchannel."
+                )
+            else:
+                try:
+                    target = await context.bot.get_chat(chat_id)
+                    label = f"@{target.username}" if target.username else (target.title or str(chat_id))
+                    await update.message.reply_text(f"Current upload channel: {label} ({chat_id})")
+                except Exception:
+                    await update.message.reply_text(f"Configured upload channel ID: {chat_id}")
+            return
+    else:
+        target_ref = context.args[0].strip()
 
-    target_ref = context.args[0].strip()
     try:
         target = await context.bot.get_chat(target_ref)
-        member = await context.bot.get_chat_member(target.id, context.bot.id)
         if target.type != "channel":
             raise ValueError("That destination is not a channel.")
+        member = await context.bot.get_chat_member(target.id, context.bot.id)
         if member.status not in ("administrator", "creator") or not getattr(member, "can_post_messages", False):
             raise ValueError("Add the bot as a channel administrator with permission to post messages.")
         _save_upload_settings(target.id)
         settings["upload_chat_id"] = target.id
         context.application.bot_data["upload_settings"] = settings
         label = f"@{target.username}" if target.username else (target.title or str(target.id))
-        await update.message.reply_text(f"✅ Upload channel set to {label}. New videos will be sent there.")
+        await update.message.reply_text(f"✅ Upload channel set to {label} ({target.id}). New videos will be sent there.")
     except Exception as exc:
         await update.message.reply_text(f"Could not set that channel: {html.escape(str(exc)[:300])}")
-
 
 async def clear_channel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not _is_owner(update):
