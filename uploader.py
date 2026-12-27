@@ -1,9 +1,12 @@
 import asyncio
+import html
 import logging
 import os
 from urllib.parse import unquote, urlparse
 
 from wzgram import Client
+
+from media_metadata import create_video_metadata
 
 log = logging.getLogger("watchhentai.uploader")
 _upload_lock = asyncio.Lock()
@@ -59,13 +62,31 @@ async def upload_video(
             f"{max_bytes / 1_000_000:.0f} MB."
         )
 
-    caption = f'<b>{title}</b>' + chr(10) * 2 + f'<a href="{source_url}">Source page</a>'
-    log.info("Uploading %s (%.1f MB) through WZGram MTProto", title, size / 1_000_000)
-    async with _upload_lock:
-        return await client.send_video(
-            chat_id=chat_id,
-            video=video_path,
-            caption=caption[:1024],
-            parse_mode="html",
-            supports_streaming=True,
-        )
+    media, thumbnail_path = await asyncio.to_thread(create_video_metadata, video_path)
+    caption = (
+        f'<b>{html.escape(title)}</b>' + chr(10) * 2
+        + f'<a href="{html.escape(source_url, quote=True)}">Source page</a>'
+    )
+    log.info(
+        "Uploading %s (%.1f MB; %ss, %sx%s) through WZGram MTProto",
+        title, size / 1_000_000, media["duration"], media["width"], media["height"],
+    )
+    try:
+        async with _upload_lock:
+            return await client.send_video(
+                chat_id=chat_id,
+                video=video_path,
+                caption=caption[:1024],
+                parse_mode="html",
+                duration=media["duration"],
+                width=media["width"],
+                height=media["height"],
+                thumb=thumbnail_path,
+                file_name=os.path.basename(video_path),
+                supports_streaming=True,
+            )
+    finally:
+        try:
+            os.unlink(thumbnail_path)
+        except FileNotFoundError:
+            pass
