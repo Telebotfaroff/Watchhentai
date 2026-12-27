@@ -5,3 +5,5 @@ __pycache__/
 *.py[cod]
 downloads/
 *.log
+*.session*
+wzgram-upload-smoke-test.mp4
