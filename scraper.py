@@ -8,6 +8,7 @@ from url_parser import parse_watchhentai_url
 
 BASE_URL = "https://watchhentai.net/"
 SERIES_INDEX = urljoin(BASE_URL, "series/")
+ALLOWED_HOSTS = {"watchhentai.net", "www.watchhentai.net"}
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (compatible; WatchHentaiBot/1.0)",
     "Accept": "text/html,application/xhtml+xml",
@@ -40,7 +41,7 @@ def scrape_series_page(page: int = 1) -> dict:
         href = urljoin(url, anchor.get("href", ""))
         parsed = urlparse(href)
         path = parsed.path.rstrip("/")
-        if parsed.hostname not in {"watchhentai.net", "www.watchhentai.net"}:
+        if parsed.hostname not in ALLOWED_HOSTS:
             continue
         if not path.startswith("/series/") or path == "/series":
             continue
@@ -61,24 +62,32 @@ def scrape_series_page(page: int = 1) -> dict:
 
 
 def scrape_series_details(url: str) -> dict:
-    """Extract a series title and its episode links from a series page."""
+    """Extract the series title and unique episode URLs from an individual series page."""
     url = parse_watchhentai_url(url)
     if not urlparse(url).path.startswith("/series/"):
         raise ValueError("That URL is not an individual series page.")
 
     soup = fetch_soup(url)
     heading = soup.find("h1")
-    title = heading.get_text(" ", strip=True) if heading else (soup.title.get_text(" ", strip=True) if soup.title else "Series")
+    title = heading.get_text(" ", strip=True) if heading else (
+        soup.title.get_text(" ", strip=True) if soup.title else "Series"
+    )
     episodes = []
     seen = set()
 
-    # The site's episode list links point to /videos/ pages.
     for anchor in soup.select('a[href*="/videos/"]'):
         episode_url = urljoin(url, anchor.get("href", ""))
-        label = _clean_title(anchor)
-        if episode_url in seen or not label:
+        parsed = urlparse(episode_url)
+        if parsed.hostname not in ALLOWED_HOSTS or not parsed.path.startswith("/videos/"):
             continue
-        seen.add(episode_url)
+        episode_url = parse_watchhentai_url(episode_url)
+        canonical = parsed.path.rstrip("/") + "/"
+        if canonical in seen:
+            continue
+        label = _clean_title(anchor)
+        if not label:
+            label = parsed.path.rstrip("/").rsplit("/", 1)[-1].replace("-", " ")
+        seen.add(canonical)
         episodes.append({"title": label[:180], "url": episode_url})
 
     return {"title": title[:220], "url": url, "episodes": episodes}
