@@ -1,19 +1,22 @@
 # WatchHentai Telegram Bot
 
-A small Python Telegram bot with four parts:
+A Python Telegram bot with four parts:
 
-1. **Website scraper** — reads the WatchHentai series index and individual page metadata.
+1. **Website scraper** — reads the WatchHentai series index and individual episode metadata.
 2. **URL parser** — validates WatchHentai series and episode URLs.
-3. **Download manager** — downloads a submitted page with yt-dlp.
-4. **Telegram uploader** — sends the downloaded video with a metadata caption and removes the temporary file after a successful upload.
+3. **Download manager** — resolves the site's own Download button and streams the resulting MP4 URL to disk.
+4. **Telegram uploader** — uploads videos through WZGram MTProto, with a configured limit below 2 GB.
 
 ## Setup
 
 1. Create a Telegram bot with BotFather and copy its token.
-2. Copy `.env.example` to `.env` and set `BOT_TOKEN`.
-3. Install Python 3.11+ and FFmpeg.
-4. Install dependencies: `pip install -r requirements.txt`
-5. Run: `python bot.py`
+2. Obtain Telegram API credentials (`API_ID` and `API_HASH`) from `my.telegram.org`.
+3. Copy `.env.example` to `.env` and set `BOT_TOKEN`, `API_ID`, and `API_HASH`.
+4. Install Python 3.11+.
+5. Install dependencies: `pip install -r requirements.txt`
+6. Run: `python bot.py`
+
+Keep the credentials private. Do not commit the `.env` file.
 
 ## Commands
 
@@ -21,11 +24,17 @@ A small Python Telegram bot with four parts:
 - `/series` — list series from the first index page
 - `/series 2` — list another index page
 
-Send a supported WatchHentai series or episode URL to inspect it. For an episode page, the bot attempts to download media through yt-dlp and upload it to Telegram.
+Send a supported WatchHentai series or episode URL to inspect it. For an episode page, the bot resolves the website's Download button, downloads the MP4, and uploads it using WZGram MTProto.
+
+## Upload behavior
+
+- Uploads use WZGram's MTProto client, not the Telegram Bot API `send_video` method.
+- The default maximum is 1,900 MB to leave a margin below the 2 GB upload ceiling. Change `MAX_FILE_SIZE_MB` if needed, without exceeding the Telegram account/client limit.
+- The WZGram client is started with the bot and stopped during shutdown.
+- Temporary files are deleted only after Telegram confirms a successful upload. Failed uploads retain the file for troubleshooting.
 
 ## Notes
 
 - Series listing is paginated; each request reads only the requested page.
-- The site may change its HTML structure or media delivery. The scraper uses conservative link detection, and the downloader depends on yt-dlp being able to extract the page's media.
-- Temporary files are retained when upload fails so the failure can be diagnosed; successful uploads are cleaned up.
+- The site may change its HTML structure or media delivery.
 - No dashboard or database is included.
