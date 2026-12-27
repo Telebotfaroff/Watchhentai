@@ -11,7 +11,7 @@ A Python Telegram bot with four parts:
 
 1. Create a Telegram bot with BotFather and copy its token.
 2. Obtain Telegram API credentials (`API_ID` and `API_HASH`) from `my.telegram.org`.
-3. Copy `.env.example` to `.env` and set `BOT_TOKEN`, `API_ID`, and `API_HASH`. Set `WZGRAM_PROXY` only if your host needs an HTTP, SOCKS4, or SOCKS5 proxy for Telegram MTProto.
+3. Copy `.env.example` to `.env` and set `BOT_TOKEN`, `API_ID`, `API_HASH`, and `OWNER_ID` (your numeric Telegram user ID, required for channel-management commands). Set `WZGRAM_PROXY` only if your host needs an HTTP, SOCKS4, or SOCKS5 proxy for Telegram MTProto.
 4. Install Python 3.11+.
 5. Install dependencies: `pip install -r requirements.txt`
 6. Run: `python bot.py`
@@ -23,6 +23,9 @@ Keep the credentials private. Do not commit the `.env` file.
 - `/start` — help
 - `/series` — list series from the first index page
 - `/series 2` — list another index page
+- `/setchannel @channel` — set the channel where new videos are uploaded (owner only; bot must be an administrator with posting permission)
+- `/setchannel` — show the current upload destination
+- `/clearchannel` — return to uploading in the private chat where the URL was sent
 
 Send an individual WatchHentai episode URL to download and upload that episode.
 
@@ -33,7 +36,7 @@ Send an individual `/series/...` URL to inspect its episode list. The bot shows 
 - Uploads use WZGram's MTProto client, not the Telegram Bot API `send_video` method.
 - Before upload, FFmpeg extracts the real duration and frame dimensions and generates a JPEG thumbnail. These are passed to Telegram together with the original filename and streaming support.
 - The default maximum is 1,900 MB to leave a margin below the 2 GB upload ceiling. Change `MAX_FILE_SIZE_MB` if needed, without exceeding the Telegram account/client limit.
-- Uploads are serialized: only one video is sent at a time.
+- Uploads are serialized: only one video is sent at a time. The owner can set a persistent upload channel with `/setchannel @channel`; the setting is stored in the ignored local `upload_settings.json` file. The bot must be an administrator in that channel with permission to post. `/clearchannel` restores private-chat delivery.
 - Download and Telegram upload progress are shown with a block progress bar, byte counts, and percentage when the transport reports a total size.
 - Progress messages automatically refresh every 10 seconds and include a manual Refresh button.
 - The WZGram client is started with the bot and stopped during shutdown.
